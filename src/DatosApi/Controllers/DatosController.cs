@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DatosApi.Contracts;
 using DatosApi.Data;
 using DatosApi.Errors;
@@ -42,9 +43,29 @@ public sealed class DatosController : ControllerBase
         [FromQuery] int page = 1,
         CancellationToken cancellationToken = default)
     {
+        if (HttpContext?.Request.Query is { } query)
+        {
+            foreach (var key in query.Keys)
+            {
+                if (!string.Equals(key, "page", StringComparison.OrdinalIgnoreCase))
+                {
+                    ModelState.AddModelError(key, $"El parámetro '{key}' no está permitido.");
+                }
+            }
+
+            if (query["page"].Count > 1)
+            {
+                ModelState.AddModelError("page", "El parámetro 'page' no puede repetirse.");
+            }
+        }
+
         if (page < 1)
         {
             ModelState.AddModelError(nameof(page), "El número de página debe ser mayor o igual a 1.");
+        }
+
+        if (!ModelState.IsValid)
+        {
             return ProblemaDeValidacion();
         }
 
@@ -83,11 +104,14 @@ public sealed class DatosController : ControllerBase
     /// <response code="201">Dato creado. Incluye el ID generado por la secuencia.</response>
     /// <response code="400">Datos de entrada inválidos.</response>
     /// <response code="409">Ya existe un dato con el mismo CODIGO y SECUENCIA.</response>
+    /// <response code="415">Tipo de contenido no admitido (se requiere application/json).</response>
     /// <response code="500">Error inesperado.</response>
     [HttpPost]
+    [Consumes("application/json")]
     [ProducesResponseType(typeof(DatoDto), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status415UnsupportedMediaType)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
     public async Task<ActionResult<DatoDto>> Crear(
         [FromBody] CrearDatoRequest request,
@@ -100,7 +124,7 @@ public sealed class DatosController : ControllerBase
             _pesosEspecialesPublisher.Publicar(id);
         }
 
-        var dto = new DatoDto
+        var dto = await _repository.ObtenerAsync(id, cancellationToken) ?? new DatoDto
         {
             Id = id,
             Codigo = request.Codigo.Trim(),
@@ -115,21 +139,25 @@ public sealed class DatosController : ControllerBase
 
     /// <summary>Actualiza únicamente la descripción de un dato.</summary>
     /// <remarks>
-    /// Cualquier intento de enviar un campo distinto de <c>descripcion</c> se
-    /// rechaza con 400 y no llega a la base de datos. Enviar null o una cadena
-    /// vacía borra la descripción.
+    /// La propiedad <c>descripcion</c> debe estar presente en el cuerpo JSON.
+    /// Cualquier intento de enviar un campo distinto de <c>descripcion</c> o un cuerpo
+    /// sin esa propiedad se rechaza con 400 y no llega a la base de datos. Enviar
+    /// <c>null</c> o una cadena vacía borra la descripción.
     /// </remarks>
     /// <param name="id">ID del dato.</param>
     /// <param name="request">Nueva descripción.</param>
     /// <param name="cancellationToken">Token de cancelación.</param>
     /// <response code="200">Dato actualizado.</response>
-    /// <response code="400">Datos de entrada inválidos o campos no permitidos.</response>
+    /// <response code="400">Datos de entrada inválidos, propiedad faltante o campos no permitidos.</response>
     /// <response code="404">No existe un dato con ese ID.</response>
+    /// <response code="415">Tipo de contenido no admitido (se requiere application/json).</response>
     /// <response code="500">Error inesperado.</response>
     [HttpPut("{id:long}")]
+    [Consumes("application/json")]
     [ProducesResponseType(typeof(DatoDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status415UnsupportedMediaType)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
     public async Task<ActionResult<DatoDto>> Actualizar(
         long id,
@@ -179,8 +207,9 @@ public sealed class DatosController : ControllerBase
         {
             Status = StatusCodes.Status400BadRequest,
             Title = "Solicitud inválida",
-            Instance = HttpContext.Request.Path
+            Instance = HttpContext?.Request.Path
         };
+        problem.Extensions["traceId"] = Activity.Current?.Id ?? HttpContext?.TraceIdentifier;
 
         return new ObjectResult(problem)
         {

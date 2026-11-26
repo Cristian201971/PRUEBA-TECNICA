@@ -31,11 +31,12 @@ public sealed class OracleDatosRepository : IDatosRepository
             await using var command = CrearComando(connection, "PKG_DATOS.SP_INSERTAR");
             command.Transaction = transaction;
 
+            var descripcionNormalizada = string.IsNullOrWhiteSpace(request.Descripcion) ? null : request.Descripcion;
             command.Parameters.Add(new OracleParameter("p_codigo", OracleDbType.Varchar2, request.Codigo.Trim(), ParameterDirection.Input));
             command.Parameters.Add(new OracleParameter("p_secuencia", OracleDbType.Int32, request.Secuencia!.Value, ParameterDirection.Input));
             command.Parameters.Add(new OracleParameter("p_fecha_recepcion", OracleDbType.TimeStamp, request.FechaRecepcion!.Value, ParameterDirection.Input));
             command.Parameters.Add(new OracleParameter("p_peso", OracleDbType.Decimal, request.Peso!.Value, ParameterDirection.Input));
-            command.Parameters.Add(new OracleParameter("p_descripcion", OracleDbType.Varchar2, (object?)request.Descripcion ?? DBNull.Value, ParameterDirection.Input));
+            command.Parameters.Add(new OracleParameter("p_descripcion", OracleDbType.Varchar2, (object?)descripcionNormalizada ?? DBNull.Value, ParameterDirection.Input));
 
             var idParameter = new OracleParameter("p_id", OracleDbType.Decimal, ParameterDirection.Output);
             command.Parameters.Add(idParameter);
@@ -85,7 +86,10 @@ public sealed class OracleDatosRepository : IDatosRepository
         CancellationToken cancellationToken)
     {
         await using var connection = await AbrirConexionAsync(cancellationToken);
+        // Transacción serializable para que COUNT(*) y el cursor lean la misma fotografía.
+        using var transaction = connection.BeginTransaction(IsolationLevel.Serializable);
         await using var command = CrearComando(connection, "PKG_DATOS.SP_LISTAR_PAGINADO");
+        command.Transaction = transaction;
 
         command.Parameters.Add(new OracleParameter("p_codigo", OracleDbType.Varchar2, DBNull.Value, ParameterDirection.Input));
         command.Parameters.Add(new OracleParameter("p_offset", OracleDbType.Int64, offset, ParameterDirection.Input));

@@ -99,6 +99,78 @@ public class CrearDatoRequestValidationTests
     }
 
     [Fact]
+    public void CodigoConMasDe32BytesUtf8_EsInvalido()
+    {
+        var request = new CrearDatoRequest
+        {
+            Codigo = new string('ñ', 17), // 34 bytes UTF-8
+            Secuencia = 1,
+            FechaRecepcion = DateTime.UtcNow,
+            Peso = 1m
+        };
+
+        Assert.Contains(Validar(request), r => r.MemberNames.Contains(nameof(CrearDatoRequest.Codigo)));
+    }
+
+    [Fact]
+    public void CodigoCon32BytesUtf8_EsValido()
+    {
+        var request = new CrearDatoRequest
+        {
+            Codigo = new string('ñ', 16), // 32 bytes UTF-8
+            Secuencia = 1,
+            FechaRecepcion = DateTime.UtcNow,
+            Peso = 1m
+        };
+
+        Assert.Empty(Validar(request));
+    }
+
+    [Fact]
+    public void DescripcionCon320Emojis_EsValida()
+    {
+        var request = new CrearDatoRequest
+        {
+            Codigo = "COD-00001",
+            Secuencia = 1,
+            FechaRecepcion = DateTime.UtcNow,
+            Peso = 1m,
+            Descripcion = string.Concat(Enumerable.Repeat("📦", 320))
+        };
+
+        Assert.Empty(Validar(request));
+    }
+
+    [Fact]
+    public void DescripcionCon321Emojis_EsInvalida()
+    {
+        var request = new CrearDatoRequest
+        {
+            Codigo = "COD-00001",
+            Secuencia = 1,
+            FechaRecepcion = DateTime.UtcNow,
+            Peso = 1m,
+            Descripcion = string.Concat(Enumerable.Repeat("📦", 321))
+        };
+
+        Assert.Contains(Validar(request), r => r.MemberNames.Contains(nameof(CrearDatoRequest.Descripcion)));
+    }
+
+    [Fact]
+    public void PesoFueraDeRangoOracle_EsInvalido()
+    {
+        var request = new CrearDatoRequest
+        {
+            Codigo = "COD-00001",
+            Secuencia = 1,
+            FechaRecepcion = DateTime.UtcNow,
+            Peso = 1_000_000_000_000_000m
+        };
+
+        Assert.Contains(Validar(request), r => r.MemberNames.Contains(nameof(CrearDatoRequest.Peso)));
+    }
+
+    [Fact]
     public void CamposObligatoriosFaltantes_SonInvalidos()
     {
         var request = new CrearDatoRequest { Codigo = "COD-00001" };

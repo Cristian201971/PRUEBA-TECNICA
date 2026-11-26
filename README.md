@@ -8,13 +8,14 @@ API REST en **.NET 8** sobre **Oracle** (a través del package `PKG_DATOS`, usan
 prueba-tecnica/
 ├─ src/DatosApi/                 API ASP.NET Core (net8.0)
 │  ├─ Controllers/               DatosController
-│  ├─ Contracts/                 DTOs, validaciones y paginación
+│  ├─ Contracts/                 DTOs, validaciones Oracle/Unicode y paginación
 │  ├─ Data/                      Repositorio ADO.NET sobre PKG_DATOS
-│  ├─ Messaging/                 Publicador RabbitMQ + regla de umbral
-│  ├─ Errors/                    ProblemDetails y excepciones de dominio
+│  ├─ Messaging/                 Publicador RabbitMQ (thread-safe + confirms) + política
+│  ├─ Errors/                    ProblemDetails (RFC 9457) y excepciones de dominio
+│  ├─ OpenApi/                   Filtros OpenAPI (esquema estricto y problem+json)
 │  └─ Options/                   Configuración Oracle y RabbitMQ
-├─ tests/DatosApi.Tests/         Tests xUnit (19)
-├─ oracle/sql/05_fix_listar.sql  Corrección SQL (SP_LISTAR + paginación)
+├─ tests/DatosApi.Tests/         Tests xUnit (unitarios, contrato HTTP e integración)
+├─ oracle/sql/05_fix_listar.sql  Corrección SQL (SP_LISTAR + paginación + índices)
 ├─ Dockerfile                    Imagen de la API (extra opcional)
 └─ README.md
 ```
@@ -34,12 +35,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verificar.ps1
 
 La corrección SQL (`oracle/sql/05_fix_listar.sql`) se aplica automáticamente en el **primer arranque** porque `oracle/init/01_crear_objetos.sh` la ejecuta después de `04_seed.sql`.
 
-Si el volumen de Oracle **ya existía** antes de aplicar la corrección, ejecútala manualmente:
+Si el volumen de Oracle **ya existía** antes de aplicar la corrección, ejecútala directamente desde el archivo montado en el contenedor:
 
 ```powershell
-$sql = Get-Content -Raw .\oracle\sql\05_fix_listar.sql
-"SET ECHO OFF FEEDBACK ON SERVEROUTPUT ON`nWHENEVER SQLERROR EXIT FAILURE`n$sql`nEXIT`n" |
-  docker exec -i prueba-oracle sh -c 'tr -d ''\015'' | sqlplus -s -L prueba/prueba@//localhost/FREEPDB1'
+"SET ECHO OFF FEEDBACK ON SERVEROUTPUT ON`nWHENEVER SQLERROR EXIT FAILURE`n@/opt/prueba/sql/05_fix_listar.sql`nEXIT`n" |
+  docker exec -i prueba-oracle sqlplus -s -L prueba/prueba@//localhost/FREEPDB1
 ```
 
 El script es idempotente: puede ejecutarse varias veces sin error.
@@ -52,28 +52,9 @@ Desde la **raíz del repositorio** (donde está este README):
 dotnet run --project src/DatosApi
 ```
 
-También puedes usar los scripts incluidos, que hacen lo mismo:
+También puedes usar los scripts incluidos (`.\run.ps1`, `run.cmd`, `./run.sh`) o entrar a `src/DatosApi` y ejecutar `dotnet run`.
 
-```powershell
-.\run.ps1
-```
-
-```bat
-run.cmd
-```
-
-```bash
-./run.sh
-```
-
-O entrar a la carpeta del proyecto y ejecutar `dotnet run`:
-
-```bash
-cd src/DatosApi
-dotnet run
-```
-
-> **Importante:** `dotnet run` a secas en la raíz **no** funciona porque en la raíz hay una solución (`PruebaTecnica.sln`) pero no un archivo `.csproj`. Hay que indicar `--project src/DatosApi` o entrar a `src/DatosApi`.
+> **Importante:** `dotnet run` a secas en la raíz **no** funciona porque en la raíz hay una solución (`PruebaTecnica.sln`) pero no un archivo `.csproj`.
 
 Queda escuchando en **http://localhost:5080** (perfil `http` de `launchSettings.json`).
 
@@ -87,47 +68,36 @@ La conexión se configura en `src/DatosApi/appsettings.json` y puede sobrescribi
 - `Oracle__ConnectionString` — por defecto `User Id=prueba;Password=prueba;Data Source=localhost:1521/FREEPDB1`
 - `RabbitMq__HostName`, `RabbitMq__Port`, `RabbitMq__UserName`, `RabbitMq__Password`, `RabbitMq__VirtualHost`, `RabbitMq__QueueName`
 
-## 3. Endpoints
+## 3. Endpoints y contrato
 
-| Método | Ruta | Éxito | Errores documentados |
-|---|---|---|---|
-| `GET` | `/api/datos?page=1` | `200` página de 20 registros | `400`, `500` |
-| `GET` | `/api/datos/{id}` | `200` | `404`, `500` |
-| `POST` | `/api/datos` | `201` + `Location` + `id` | `400`, `409`, `500` |
-| `PUT` | `/api/datos/{id}` | `200` | `400`, `404`, `500` |
-| `DELETE` | `/api/datos/{id}` | `204` | `404`, `500` |
+| Método | Ruta | Consume | Éxito | Errores documentados (`application/problem+json`) |
+|---|---|---|---|---|
+| `GET` | `/api/datos?page=1` | — | `200` página de 20 registros | `400`, `500` |
+| `GET` | `/api/datos/{id}` | — | `200` | `404`, `500` |
+| `POST` | `/api/datos` | `application/json` | `201` + `Location` + `id` | `400`, `409`, `415`, `500` |
+| `PUT` | `/api/datos/{id}` | `application/json` | `200` | `400`, `404`, `415`, `500` |
+| `DELETE` | `/api/datos/{id}` | — | `204` | `404`, `500` |
 
-Los errores se devuelven como `ProblemDetails` (RFC 9457); los de validación como `ValidationProblemDetails`.
+Todos los errores (incluidos `404` de rutas inexistentes, `405` con encabezado `Allow`, `415` por tipo de contenido no admitido, errores de validación y `500`) se devuelven en formato `ProblemDetails` / `ValidationProblemDetails` (RFC 9457) con `application/problem+json` y `traceId`.
+
+### Validaciones, rangos y normalizaciones
+
+- **`codigo`:** obligatorio, máximo **32 bytes UTF-8** (la columna en Oracle es `VARCHAR2(32 BYTE)` en `AL32UTF8`). Se aplica `Trim()` antes de medir y almacenar, preservando mayúsculas/minúsculas.
+- **`secuencia`:** entero de 32 bits (`Int32`), obligatorio. La combinación `(codigo, secuencia)` es única (`409 Conflict` si ya existe).
+- **`fechaRecepcion`:** obligatoria. Se almacena como Oracle `TIMESTAMP(6)` sin zona horaria (precisión de microsegundos). La respuesta `201` consulta el registro almacenado para garantizar consistencia exacta con `GET /api/datos/{id}`.
+- **`peso`:** obligatorio, hasta 4 decimales, rango `0` a `999999999999999.9999` (`NUMBER(19,4)`). La restricción `peso >= 0` es una regla explícita de dominio.
+- **`descripcion`:** opcional, máximo **320 caracteres Unicode** (`Rune`s, compatible con `VARCHAR2(320 CHAR)` en `AL32UTF8`). Cadenas vacías o de solo espacios se normalizan a `null`.
+- **Actualización (`PUT /api/datos/{id}`):**
+  - `{}` (propiedad `descripcion` ausente) → `400 Bad Request` (`[JsonRequired]`), no llega a Oracle.
+  - `{"descripcion": null}`, `{"descripcion": ""}` o `{"descripcion": "   "}` → borran la descripción (`null`).
+  - Cualquier propiedad adicional (p. ej. `peso`, `codigo`) → `400 Bad Request` (`JsonUnmappedMemberHandling.Disallow`), no llega a Oracle.
+- **Listado (`GET /api/datos`):** solo admite el parámetro opcional `page` (por defecto `1`, entero ≥ `1`, único). Parámetros adicionales (`pageSize`, etc.) o `page` repetido devuelven `400 Bad Request`.
 
 ### Ejemplos
-
-Listado paginado (20 fijos por página):
 
 ```bash
 curl "http://localhost:5080/api/datos?page=1"
 ```
-
-```json
-{
-  "items": [
-    {
-      "id": 100123,
-      "codigo": "COD-05000",
-      "secuencia": 20,
-      "fechaRecepcion": "2026-10-31T23:59:59.123456",
-      "peso": 150.25,
-      "descripcion": "Pedido urgente para Concepción (lote 100000)",
-      "totalCodigo": 20
-    }
-  ],
-  "pagina": 1,
-  "tamanoPagina": 20,
-  "totalRegistros": 100000,
-  "totalPaginas": 5000
-}
-```
-
-Crear un dato (si `peso > 100.64` se publica el ID en `pesos_especiales`):
 
 ```bash
 curl -X POST "http://localhost:5080/api/datos" \
@@ -135,15 +105,11 @@ curl -X POST "http://localhost:5080/api/datos" \
   -d '{"codigo":"COD-99999","secuencia":1,"fechaRecepcion":"2026-11-26T10:00:00","peso":100.65,"descripcion":"Prueba"}'
 ```
 
-Actualizar solo la descripción (cualquier otro campo devuelve `400` y no llega a la BD):
-
 ```bash
 curl -X PUT "http://localhost:5080/api/datos/100123" \
   -H "Content-Type: application/json" \
   -d '{"descripcion":"Recepción verificada"}'
 ```
-
-Eliminar:
 
 ```bash
 curl -X DELETE "http://localhost:5080/api/datos/100123"
@@ -153,38 +119,46 @@ curl -X DELETE "http://localhost:5080/api/datos/100123"
 
 El `SELECT` original de `SP_LISTAR` tenía tres problemas:
 
-1. **Llamada PL/SQL por fila.** `FN_TOTAL_POR_CODIGO(d.CODIGO)` se ejecutaba una vez por cada registro. Con 100.000 filas eran 100.000 cambios de contexto SQL↔PL/SQL y 100.000 `COUNT` independientes. Este era el costo dominante.
-2. **`ORDER BY TO_CHAR(FECHARECEPCION, 'YYYYMMDDHH24MISSFF6')`.** Convertir cada `TIMESTAMP` a cadena obliga a calcular la función fila a fila, impide aprovechar un índice por fecha y ordena cadenas (más CPU y memoria) en lugar de valores `TIMESTAMP`.
-3. **`UPPER(TRIM(d.CODIGO))` en el `WHERE`.** Envolver la columna en funciones inutiliza el índice `UX_DATOS_COD_SEC` cuando se filtra por código.
+1. **Llamada PL/SQL por fila.** `FN_TOTAL_POR_CODIGO(d.CODIGO)` se ejecutaba una vez por cada registro (100.000 cambios de contexto SQL↔PL/SQL y 100.000 `COUNT` independientes). Era el costo dominante.
+2. **`ORDER BY TO_CHAR(FECHARECEPCION, 'YYYYMMDDHH24MISSFF6')`.** Convertir cada `TIMESTAMP` a cadena obliga a calcular la función fila a fila, impide aprovechar un índice por fecha y ordena cadenas en lugar de valores `TIMESTAMP`.
+3. **`UPPER(TRIM(d.CODIGO))` en el `WHERE`.** Sin índice basado en funciones, impedía indexar el filtro normalizado.
 
 **Corrección** (`oracle/sql/05_fix_listar.sql`):
 
-- `TOTAL_CODIGO` se calcula con `COUNT(*) OVER (PARTITION BY d.CODIGO)`: un único recorrido, sin llamadas PL/SQL.
-- Se ordena directamente por `d.FECHARECEPCION DESC, d.ID DESC`. El `ID` como desempate hace la paginación determinista.
-- El predicado usa `d.CODIGO = UPPER(TRIM(p_codigo))`, dejando la columna libre para usar el índice.
-- Se añadió `SP_LISTAR_PAGINADO`, que pagina con `OFFSET ... FETCH NEXT` y calcula `TOTAL_CODIGO` **solo para las 20 filas de la página** mediante una subconsulta sobre el índice de `CODIGO`.
-- Se creó el índice `IX_DATOS_FECHA_ID (FECHARECEPCION DESC, ID DESC)` para evitar el sort completo al paginar.
+- `TOTAL_CODIGO` se calcula con `COUNT(*) OVER (PARTITION BY d.CODIGO)` en `SP_LISTAR`: un único recorrido, sin llamadas PL/SQL.
+- Se ordena directamente por `d.FECHARECEPCION DESC, d.ID DESC` (el `ID` hace la paginación determinista).
+- Se preserva la semántica original del filtro `UPPER(TRIM(d.CODIGO)) = UPPER(TRIM(p_codigo))` junto con el índice basado en funciones `IX_DATOS_CODIGO_NORM`.
+- `SP_LISTAR_PAGINADO` pagina con `OFFSET ... FETCH NEXT` y calcula `TOTAL_CODIGO` como conteo global del código exacto **solo para las 20 filas de la página**. Se ejecuta dentro de una transacción `Serializable` para que el `COUNT(*)` total y el cursor lean la misma fotografía.
+- Se creó el índice `IX_DATOS_FECHA_ID (FECHARECEPCION DESC, ID DESC)`.
 
-Verificación rápida del `SP_LISTAR` corregido recorriendo las 100.000 filas: **~250 ms** en el contenedor entregado.
+**Mediciones observadas en el contenedor Oracle (100.000 filas, tras calentamiento):**
 
-## 5. Decisiones de diseño
+| Operación | Tiempo medido |
+|---|---|
+| `SP_LISTAR_PAGINADO` página 1 (20 filas, `total=100000`) | ~13 ms |
+| `SP_LISTAR_PAGINADO` página 2500 (`offset=49980`, 20 filas) | ~82 ms |
+| `SP_LISTAR` completo (100.000 filas) | ~257 ms |
 
-- **Listado paginado:** el endpoint recibe **solo `page`** (según el enunciado) y devuelve 20 registros fijos. `totalRegistros` y `totalPaginas` se calculan en el procedimiento y en la API. Si se pide una página posterior a la última, se devuelve `200` con `items: []` y metadatos correctos.
-- **Actualización restringida:** `PUT /api/datos/{id}` acepta únicamente `descripcion`. Se configura `JsonUnmappedMemberHandling.Disallow`, por lo que enviar `codigo`, `peso`, etc. produce `400` antes de tocar la base. La actualización usa `SP_ACTUALIZAR_DESCRIPCION`, atómica y limitada a esa columna. `null` o cadena vacía borran la descripción.
-- **Duplicados:** si `CODIGO + SECUENCIA` ya existe, Oracle lanza `ORA-00001` y la API responde `409 Conflict`.
-- **No encontrado:** el package lanza `-20001`; el repositorio lo traduce y la API responde `404`.
-- **RabbitMQ no disponible:** la publicación es *best-effort* y ocurre **después** de guardar. Si el broker no responde, se registra el error en el log y la API responde `201` igualmente, porque el dato ya está persistido en Oracle. Se publica solo en creaciones (no en actualizaciones) y solo si `peso > 100.64` (estrictamente). El mensaje es persistente, `content_type application/json` y cuerpo `{"id": N}`.
-- **Formato de errores:** `ProblemDetails`/`ValidationProblemDetails` para todos los errores, incluidos los `500`.
-- **Secuencias:** los saltos de `SEQ_DATOS` son normales y no se corrigen.
-- **Zona horaria:** `FECHARECEPCION` se guarda tal cual llega (Oracle `TIMESTAMP` sin zona horaria).
+## 5. Mensajería RabbitMQ
+
+- Se publica **solo al crear** un dato cuando `peso > 100.64` (estrictamente) y **después** de confirmar la transacción en Oracle.
+- Mensaje JSON `{"id": N}` con `content_type = application/json` y `DeliveryMode = 2` (persistente).
+- El publicador serializa el acceso al canal `IModel` con un `lock`, usa `mandatory: true` y habilita **publisher confirms** (`ConfirmSelect` + `WaitForConfirmsOrDie`).
+- **Si RabbitMQ no está disponible o no confirma:** la publicación es *best-effort*; se registra el error en el log y la API responde `201` igualmente porque el dato ya quedó guardado en Oracle. No hay cola *outbox* persistente (ver sección 8).
 
 ## 6. Tests
 
+Tests unitarios y de contrato HTTP (sin requerir Oracle ni RabbitMQ):
+
 ```bash
-dotnet test
+dotnet test --filter "Category!=Integration"
 ```
 
-Incluye tests de la regla de umbral (`100.64` exacto **no** publica, `100.6401` sí), validaciones del DTO de creación y cálculo de páginas.
+Tests de integración reales contra Oracle y RabbitMQ (requiere `docker compose up -d` saludable):
+
+```bash
+dotnet test --filter "Category=Integration"
+```
 
 ## 7. Docker (extra)
 
@@ -196,11 +170,8 @@ docker run --rm -p 5081:8080 \
   datos-api
 ```
 
-Desde un contenedor, Oracle y RabbitMQ del host se alcanzan con `host.docker.internal` (Docker Desktop).
-
 ## 8. Pendientes y mejoras
 
-- **Outbox** para garantizar la publicación en RabbitMQ ante caídas (hoy es best-effort).
-- **Tests de integración** contra Oracle/RabbitMQ reales (los actuales son unitarios).
-- **Paginación por keyset** para páginas muy profundas: `OFFSET` grande recorre filas descartadas.
+- **Outbox transaccional** para garantizar entrega *at-least-once* en RabbitMQ ante caídas del broker.
+- **Paginación por keyset** si se requiriera optimizar páginas muy profundas manteniendo un contrato basado en cursor en lugar de número de página.
 - Autenticación/autorización y *rate limiting*, fuera del alcance de la prueba.

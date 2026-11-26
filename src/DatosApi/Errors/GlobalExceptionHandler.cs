@@ -43,17 +43,31 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
 
         httpContext.Response.StatusCode = status;
 
-        return await _problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+        var problem = new ProblemDetails
+        {
+            Status = status,
+            Title = title,
+            Detail = detail,
+            Instance = httpContext.Request.Path
+        };
+        problem.Extensions["traceId"] = System.Diagnostics.Activity.Current?.Id ?? httpContext.TraceIdentifier;
+
+        if (await _problemDetailsService.TryWriteAsync(new ProblemDetailsContext
         {
             HttpContext = httpContext,
             Exception = exception,
-            ProblemDetails = new ProblemDetails
-            {
-                Status = status,
-                Title = title,
-                Detail = detail,
-                Instance = httpContext.Request.Path
-            }
-        });
+            ProblemDetails = problem
+        }))
+        {
+            return true;
+        }
+
+        // Fallback si el encabezado Accept del cliente impide al escritor predeterminado.
+        await httpContext.Response.WriteAsJsonAsync(
+            problem,
+            options: null,
+            contentType: "application/problem+json",
+            cancellationToken: cancellationToken);
+        return true;
     }
 }

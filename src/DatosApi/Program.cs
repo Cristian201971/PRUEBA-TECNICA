@@ -1,10 +1,13 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json.Serialization;
 using DatosApi.Data;
 using DatosApi.Errors;
 using DatosApi.Messaging;
+using DatosApi.OpenApi;
 using DatosApi.Options;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.OpenApi.Models;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -17,7 +20,15 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
     });
 
-builder.Services.AddProblemDetails();
+builder.Services.AddProblemDetails(options =>
+{
+    options.CustomizeProblemDetails = context =>
+    {
+        context.ProblemDetails.Instance ??= context.HttpContext.Request.Path;
+        context.ProblemDetails.Extensions["traceId"] =
+            Activity.Current?.Id ?? context.HttpContext.TraceIdentifier;
+    };
+});
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 
 builder.Services.Configure<ApiBehaviorOptions>(options =>
@@ -31,6 +42,8 @@ builder.Services.Configure<ApiBehaviorOptions>(options =>
             Title = "Solicitud inválida",
             Instance = context.HttpContext.Request.Path
         };
+        problem.Extensions["traceId"] =
+            Activity.Current?.Id ?? context.HttpContext.TraceIdentifier;
 
         return new ObjectResult(problem)
         {
@@ -50,6 +63,9 @@ builder.Services.AddSwaggerGen(options =>
         Description = "API REST sobre Oracle (package PKG_DATOS) que publica pesos especiales en RabbitMQ."
     });
 
+    options.SchemaFilter<StrictContractSchemaFilter>();
+    options.OperationFilter<ProblemDetailsOperationFilter>();
+
     var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
     var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
     if (File.Exists(xmlPath))
@@ -67,6 +83,40 @@ builder.Services.AddSingleton<IPesosEspecialesPublisher, RabbitMqPesosEspeciales
 var app = builder.Build();
 
 app.UseExceptionHandler();
+app.UseStatusCodePages(async statusCodeContext =>
+{
+    var httpContext = statusCodeContext.HttpContext;
+    var status = httpContext.Response.StatusCode;
+    if (status < 400 || httpContext.Response.HasStarted)
+    {
+        return;
+    }
+
+    var problem = new ProblemDetails
+    {
+        Status = status,
+        Title = ReasonPhrases.GetReasonPhrase(status),
+        Instance = httpContext.Request.Path
+    };
+    problem.Extensions["traceId"] = Activity.Current?.Id ?? httpContext.TraceIdentifier;
+
+    var problemDetailsService = httpContext.RequestServices.GetService<IProblemDetailsService>();
+    if (problemDetailsService is not null &&
+        await problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+        {
+            HttpContext = httpContext,
+            ProblemDetails = problem
+        }))
+    {
+        return;
+    }
+
+    await httpContext.Response.WriteAsJsonAsync(
+        problem,
+        options: null,
+        contentType: "application/problem+json");
+});
+
 app.UseSwagger();
 app.UseSwaggerUI(options =>
 {

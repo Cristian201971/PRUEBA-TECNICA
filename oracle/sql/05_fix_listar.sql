@@ -16,7 +16,8 @@
 --   - TOTAL_CODIGO con COUNT(*) OVER (PARTITION BY CODIGO): un solo recorrido.
 --   - ORDER BY FECHARECEPCION DESC, ID DESC: sin conversión y con desempate
 --     estable para paginar.
---   - Predicado index-friendly (la columna no se envuelve en funciones).
+--   - Se preserva el predicado original UPPER(TRIM(d.CODIGO)) = UPPER(TRIM(p_codigo))
+--     junto con el índice basado en funciones IX_DATOS_CODIGO_NORM.
 --   - SP_LISTAR_PAGINADO calcula TOTAL_CODIGO solo para las filas de la página.
 --
 -- El script es idempotente: puede ejecutarse varias veces sin error.
@@ -143,6 +144,7 @@ CREATE OR REPLACE PACKAGE BODY PKG_DATOS AS
 
 
     -- Versión corregida: sin llamada PL/SQL por fila y sin TO_CHAR en el ORDER BY.
+    -- Preserva la semántica original del filtro (sin distinguir mayúsculas ni espacios).
     PROCEDURE SP_LISTAR (
         p_codigo IN  DATOS.CODIGO%TYPE DEFAULT NULL,
         p_cursor OUT SYS_REFCURSOR
@@ -157,7 +159,7 @@ CREATE OR REPLACE PACKAGE BODY PKG_DATOS AS
                    d.DESCRIPCION,
                    COUNT(*) OVER (PARTITION BY d.CODIGO) AS TOTAL_CODIGO
               FROM DATOS d
-             WHERE (p_codigo IS NULL OR d.CODIGO = UPPER(TRIM(p_codigo)))
+             WHERE (p_codigo IS NULL OR UPPER(TRIM(d.CODIGO)) = UPPER(TRIM(p_codigo)))
              ORDER BY d.FECHARECEPCION DESC, d.ID DESC;
     END SP_LISTAR;
 
@@ -174,7 +176,7 @@ CREATE OR REPLACE PACKAGE BODY PKG_DATOS AS
         SELECT COUNT(*)
           INTO p_total
           FROM DATOS d
-         WHERE (p_codigo IS NULL OR d.CODIGO = UPPER(TRIM(p_codigo)));
+         WHERE (p_codigo IS NULL OR UPPER(TRIM(d.CODIGO)) = UPPER(TRIM(p_codigo)));
 
         OPEN p_cursor FOR
             WITH pagina AS (
@@ -185,7 +187,7 @@ CREATE OR REPLACE PACKAGE BODY PKG_DATOS AS
                        d.PESO,
                        d.DESCRIPCION
                   FROM DATOS d
-                 WHERE (p_codigo IS NULL OR d.CODIGO = UPPER(TRIM(p_codigo)))
+                 WHERE (p_codigo IS NULL OR UPPER(TRIM(d.CODIGO)) = UPPER(TRIM(p_codigo)))
                  ORDER BY d.FECHARECEPCION DESC, d.ID DESC
                  OFFSET p_offset ROWS FETCH NEXT p_limit ROWS ONLY
             )
@@ -279,6 +281,15 @@ BEGIN
 
     IF v_count = 0 THEN
         EXECUTE IMMEDIATE 'CREATE INDEX IX_DATOS_FECHA_ID ON DATOS (FECHARECEPCION DESC, ID DESC)';
+    END IF;
+
+    SELECT COUNT(*)
+      INTO v_count
+      FROM USER_INDEXES
+     WHERE INDEX_NAME = 'IX_DATOS_CODIGO_NORM';
+
+    IF v_count = 0 THEN
+        EXECUTE IMMEDIATE 'CREATE INDEX IX_DATOS_CODIGO_NORM ON DATOS (UPPER(TRIM(CODIGO)))';
     END IF;
 END;
 /
