@@ -1,0 +1,14 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+TestResults/
+
+## Configuración local
+.env
+appsettings.Local.json
+
+## Docker
+*.pid

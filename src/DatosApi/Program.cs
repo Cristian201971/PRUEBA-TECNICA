@@ -1,0 +1,84 @@
+using System.Reflection;
+using System.Text.Json.Serialization;
+using DatosApi.Data;
+using DatosApi.Errors;
+using DatosApi.Messaging;
+using DatosApi.Options;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.OpenApi.Models;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+    {
+        // Rechaza propiedades desconocidas: la actualización solo acepta "descripcion".
+        options.JsonSerializerOptions.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
+        options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+    });
+
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+
+builder.Services.Configure<ApiBehaviorOptions>(options =>
+{
+    // Los errores de validación automáticos también se devuelven como RFC 9457.
+    options.InvalidModelStateResponseFactory = context =>
+    {
+        var problem = new ValidationProblemDetails(context.ModelState)
+        {
+            Status = StatusCodes.Status400BadRequest,
+            Title = "Solicitud inválida",
+            Instance = context.HttpContext.Request.Path
+        };
+
+        return new ObjectResult(problem)
+        {
+            StatusCode = StatusCodes.Status400BadRequest,
+            ContentTypes = { "application/problem+json" }
+        };
+    };
+});
+
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "API Datos",
+        Version = "v1",
+        Description = "API REST sobre Oracle (package PKG_DATOS) que publica pesos especiales en RabbitMQ."
+    });
+
+    var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
+    var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
+    if (File.Exists(xmlPath))
+    {
+        options.IncludeXmlComments(xmlPath, includeControllerXmlComments: true);
+    }
+});
+
+builder.Services.Configure<OracleOptions>(builder.Configuration.GetSection(OracleOptions.SectionName));
+builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection(RabbitMqOptions.SectionName));
+
+builder.Services.AddSingleton<IDatosRepository, OracleDatosRepository>();
+builder.Services.AddSingleton<IPesosEspecialesPublisher, RabbitMqPesosEspecialesPublisher>();
+
+var app = builder.Build();
+
+app.UseExceptionHandler();
+app.UseSwagger();
+app.UseSwaggerUI(options =>
+{
+    options.SwaggerEndpoint("/swagger/v1/swagger.json", "API Datos v1");
+    options.RoutePrefix = "swagger";
+});
+
+app.MapControllers();
+
+app.Run();
+
+/// <summary>Punto de entrada expuesto para pruebas de integración.</summary>
+public partial class Program
+{
+}

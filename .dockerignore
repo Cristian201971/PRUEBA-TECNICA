@@ -1,0 +1,13 @@
+**/bin
+**/obj
+**/.vs
+**/.idea
+.git
+.gitignore
+tests
+README.md
+INSTRUCCIONES.md
+oracle
+rabbitmq
+scripts
+docker-compose.yml
